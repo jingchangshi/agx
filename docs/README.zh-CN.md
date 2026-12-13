@@ -92,3 +92,9 @@ agx gateway start --daemon                       # 启动本地 127.0.0.1:18080 
 | **HMAC 限时/限权令牌** | `agt1` 短期令牌自动过期，支持绑定 `readonly` 或来源 `CIDR` 及 `revoke <jti>` 秒级吊销，严禁永久主密钥上 URL |
 | **Fail2Ban 与 Origin 隔离** | 5 次失败自动封禁 IP 15 分钟；默认 `403` 拦截全部浏览器跨域 `Origin`，阻断 CSRF 与 DNS Rebinding |
 | **零本地 Shell 与 `0600`** | 无任何本机任意 Shell 执行工具、MCP 层不展开 `@file`、`154` 高危卡强制人工确认、60 分钟空闲自动关停、凭证全量 `0600` 存于 `~/.config/agx/` |
+
+---
+
+**无头 Linux 与 `agy` 生产运维手册**
+
+如需在无浏览器 Linux 服务器上配合 Windows 11 Edge + SSH/tmux + `agy` 使用（包含**切换账户、自动/手动 `RotateCookies` 续期、`systemd` 保活定时器、`context_files` 零 Token 切片、OSC 52 剪贴板穿透与多服务器部署步骤**），请查阅：[docs/HEADLESS_LINUX_AGY.md](HEADLESS_LINUX_AGY.md)。

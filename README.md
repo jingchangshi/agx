@@ -92,3 +92,9 @@ agx gateway start --daemon                       # Local 127.0.0.1:18080 Vertex 
 | **HMAC Scoped TTL Tokens** | `agt1` tokens auto-expire, bind to `readonly` or client `CIDR`, support `revoke <jti>`, and ban master keys in URLs |
 | **Fail2Ban & Origin Guard** | 5 failures ban IP for 15m; cross-origin browser `Origin` headers blocked (`403`) against CSRF / DNS rebinding |
 | **No Arbitrary Shell & `0600`** | Zero local shell execution tools, no `@file` expansion in MCP, human `user_confirmed: true` gate on `154` cards, 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |
+
+---
+
+**Headless Linux & `agy` Operations Guide**
+
+For headless Linux servers paired with Windows 11 Edge + SSH/tmux + `agy` (account switching, automatic `RotateCookies` keepalive & systemd timer, controlled MCP `context_files` slicing, OSC 52 clipboard passthrough, and multi-server setup), see [docs/HEADLESS_LINUX_AGY.md](docs/HEADLESS_LINUX_AGY.md).
