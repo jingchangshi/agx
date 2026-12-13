@@ -92,6 +92,8 @@ BASE_DIR = _resolve_base_dir()
 COOKIE_FILE = BASE_DIR / "cookie.txt"
 STATE_FILE = BASE_DIR / "session_state.json"
 STATE_LOCK_FILE = BASE_DIR / ".session_state.lock"
+CONFIG_FILE = BASE_DIR / "config.json"
+KEEPALIVE_LOG_FILE = BASE_DIR / "keepalive.log"
 ENV_FILE = BASE_DIR / "session.env"
 REPL_HISTORY_FILE = BASE_DIR / ".repl_history"
 _STATE_LOCK = threading.RLock()
@@ -905,6 +907,137 @@ def extract_authuser_from_raw(raw: str) -> str | None:
     return None
 
 
+def _clean_user_agent(val: str) -> str | None:
+    cleaned = val.replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+    if len(cleaned) < 8:
+        return None
+    return cleaned
+
+
+def _extract_single_curl_user_agent(sanitized: str) -> str | None:
+    try:
+        tokens = shlex.split(sanitized)
+    except ValueError:
+        tokens = []
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-A", "--user-agent") and i + 1 < len(tokens):
+            ua = _clean_user_agent(tokens[i + 1])
+            if ua:
+                return ua
+            i += 2
+            continue
+        if tok.startswith("-A") and len(tok) > 2:
+            ua = _clean_user_agent(tok[2:])
+            if ua:
+                return ua
+        elif tok.startswith("--user-agent="):
+            ua = _clean_user_agent(tok.split("=", 1)[1])
+            if ua:
+                return ua
+        elif tok in ("-H", "--header") and i + 1 < len(tokens):
+            hdr = tokens[i + 1]
+            if hdr.lower().startswith("user-agent:"):
+                ua = _clean_user_agent(hdr.split(":", 1)[1])
+                if ua:
+                    return ua
+            i += 2
+            continue
+        elif tok.startswith("-H") and len(tok) > 2:
+            hdr = tok[2:]
+            if hdr.lower().startswith("user-agent:"):
+                ua = _clean_user_agent(hdr.split(":", 1)[1])
+                if ua:
+                    return ua
+        elif tok.startswith("--header="):
+            hdr = tok.split("=", 1)[1]
+            if hdr.lower().startswith("user-agent:"):
+                ua = _clean_user_agent(hdr.split(":", 1)[1])
+                if ua:
+                    return ua
+        i += 1
+
+    sq_body = r"""((?:[^']|'\\''|'"'"')*)"""
+    dq_body = r"""((?:\\.|[^"\\])*)"""
+    patterns = (
+        rf"""(?:-H|--header)(?:\s*=\s*|\s*)'user-agent:\s*{sq_body}'""",
+        rf"""(?:-H|--header)(?:\s*=\s*|\s*)"user-agent:\s*{dq_body}" """,
+        rf"""(?:-A|--user-agent)(?:\s*=\s*|\s*)'{sq_body}'""",
+        rf"""(?:-A|--user-agent)(?:\s*=\s*|\s*)"{dq_body}" """,
+    )
+    for pat in patterns:
+        match = re.search(pat.rstrip(), sanitized, re.I | re.S)
+        if match:
+            raw_val = (
+                match.group(1)
+                .replace("'\"'\"'", "'")
+                .replace("'\\''", "'")
+                .replace('\\"', '"')
+            )
+            ua = _clean_user_agent(raw_val)
+            if ua:
+                return ua
+    return None
+
+
+def extract_user_agent_from_raw(raw: str) -> str | None:
+    """从 Copy as cURL (bash/cmd/all)、PowerShell、fetch 或 Request Headers 中提取真实浏览器 User-Agent。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+
+    curl_candidate = re.sub(r"^\s*[$%#>]\s+(?=curl\b)", "", text, flags=re.I)
+    if re.search(r"^\s*curl\b", curl_candidate, re.I):
+        if re.search(r'\^\r?\n|\^"', curl_candidate):
+            joined = _normalize_cmd_curl(curl_candidate)
+        else:
+            joined = re.sub(r"\\\r?\n\s*", " ", curl_candidate)
+        sanitized = re.sub(
+            r"(?:(?<=^)|(?<=\s)|(?<=-A)|(?<=-H)|(?<==))\$'((?:\\.|[^'\\])*)'",
+            _decode_ansi_c_token,
+            joined,
+        )
+        segments = [
+            seg.strip()
+            for seg in re.split(r"(?:^|\n|;)\s*(?=curl\b)", sanitized, flags=re.I)
+            if seg.strip()
+        ]
+        if len(segments) > 1:
+            ranked: list[tuple[int, str]] = []
+            for seg in segments:
+                ua = _extract_single_curl_user_agent(seg)
+                if ua:
+                    ranked.append((_curl_segment_priority(seg), ua))
+            if ranked:
+                ranked.sort(key=lambda x: x[0], reverse=True)
+                return ranked[0][1]
+            return None
+        return _extract_single_curl_user_agent(sanitized)
+
+    if re.search(r"Invoke-WebRequest|Invoke-RestMethod|System\.Net\.Cookie", text, re.I):
+        m_ps = re.search(r"""["']user-agent["']\s*=\s*["']((?:`.|[^"'])+)["']""", text, re.I)
+        if m_ps:
+            return _clean_user_agent(m_ps.group(1).replace('`"', '"').replace("`'", "'"))
+        m_ua = re.search(r"""-UserAgent\s+["']([^"']+)["']""", text, re.I)
+        if m_ua:
+            return _clean_user_agent(m_ua.group(1))
+
+    if "fetch(" in text or re.search(r"""["']user-agent["']\s*:""", text, re.I):
+        extracted = _extract_json_string_after_key(text, r"""["']user-agent["']""")
+        if extracted:
+            return _clean_user_agent(extracted)
+
+    for line in text.splitlines():
+        m_hdr = re.match(r"^\s*user-agent\s*(?::|\t)\s*(.+)$", line, re.I)
+        if m_hdr:
+            ua = _clean_user_agent(m_hdr.group(1))
+            if ua:
+                return ua
+    return None
+
+
 def parse_cookie_input(raw: str) -> str:
     """支持 Copy as cURL (bash/cmd/all)、PowerShell、JSON 数组/对象、fetch(Node.js)、Application 表格、Netscape、Request Headers 与裸 Cookie。"""
     text = raw.strip()
@@ -1233,19 +1366,34 @@ def _build_curl_config(
     url: str,
     method: str = "GET",
     headers: list[str] | None = None,
-    user_agent: str = USER_AGENT,
+    user_agent: str | None = None,
+    proxy: str | None = None,
     body_file: str | None = None,
     follow_redirects: bool = False,
     include_headers: bool = False,
     connect_timeout: int | None = None,
     max_time: int | None = None,
     write_out: str | None = None,
+    dump_header_file: str | None = None,
 ) -> str:
     """构造传递给系统 `curl -K` 的安全配置文本（避免 Cookie/XSRF/body 暴露在 ps aux 或触碰 ARG_MAX）。"""
+    effective_ua = (
+        user_agent.strip()
+        if isinstance(user_agent, str) and user_agent.strip()
+        else get_effective_user_agent()
+    )
     lines = [
         f'url = "{_curl_cfg_escape(url)}"',
-        f'user-agent = "{_curl_cfg_escape(user_agent)}"',
+        f'user-agent = "{_curl_cfg_escape(effective_ua)}"',
     ]
+    if proxy is not None:
+        effective_proxy = proxy.strip()
+    elif not _has_env_proxy_override(url) and not _is_loopback_url(url):
+        effective_proxy = get_effective_proxy()
+    else:
+        effective_proxy = ""
+    if effective_proxy:
+        lines.append(f'proxy = "{_curl_cfg_escape(effective_proxy)}"')
     if method and method.upper() != "GET":
         lines.append(f'request = "{_curl_cfg_escape(method.upper())}"')
     if follow_redirects:
@@ -1259,11 +1407,103 @@ def _build_curl_config(
     if write_out is not None:
         escaped_wo = write_out.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         lines.append(f'write-out = "{escaped_wo}"')
+    if dump_header_file is not None:
+        lines.append(f'dump-header = "{_curl_cfg_escape(dump_header_file)}"')
     for hdr in headers or []:
         lines.append(f'header = "{_curl_cfg_escape(hdr)}"')
     if body_file is not None:
         lines.append(f'data-binary = "@{_curl_cfg_escape(body_file)}"')
     return "\n".join(lines) + "\n"
+
+
+def _parse_set_cookie_headers(raw_headers: str) -> dict[str, str | None]:
+    """解析 HTTP 响应头中的 Set-Cookie（兼容 HTTP/2 小写与多次重定向多段头），仅过滤白名单会话键。
+
+    返回 dict[name, value | None]，其中 None 表示服务端明确下发了 Max-Age<=0 / 过去 Expires / 空值删除。
+    """
+    if not raw_headers:
+        return {}
+    import chrome_cookie as _cc
+
+    whitelist = frozenset(_cc.GOOGLE_COOKIE_WHITELIST)
+    updates: dict[str, str | None] = {}
+    for line in raw_headers.splitlines():
+        m = re.match(r"^\s*set-cookie\s*:\s*(.+)$", line, re.I)
+        if not m:
+            continue
+        raw_val = m.group(1).strip()
+        if not raw_val or "=" not in raw_val:
+            continue
+        parts = [p.strip() for p in raw_val.split(";")]
+        first = parts[0]
+        if "=" not in first:
+            continue
+        name, _, val = first.partition("=")
+        name = name.strip()
+        val = val.strip()
+        if name not in whitelist:
+            continue
+
+        is_delete = (not val) or (val.lower() == "deleted")
+        for attr in parts[1:]:
+            if not attr or "=" not in attr:
+                continue
+            ak, _, av = attr.partition("=")
+            ak_l = ak.strip().lower()
+            av_s = av.strip()
+            if ak_l == "max-age":
+                try:
+                    if int(av_s) <= 0:
+                        is_delete = True
+                except ValueError:
+                    pass
+            elif ak_l == "expires":
+                if re.search(r"\b1970\b|\b1969\b|\b01[- ]Jan[- ]1970\b", av_s, re.I):
+                    is_delete = True
+
+        if is_delete:
+            updates[name] = None
+        elif not any(ch in val for ch in (";", "\r", "\n", "\x00")):
+            updates[name] = val
+    return updates
+
+
+def _absorb_response_set_cookies(hdr_path: Path, *, cookie_file: Path | None = None) -> int:
+    """将 curl dump-header 捕获的白名单 Set-Cookie 变更原子合并回 cookie.txt (0600)。"""
+    try:
+        if not hdr_path.is_file() or hdr_path.stat().st_size == 0:
+            return 0
+        raw_headers = hdr_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+
+    updates = _parse_set_cookie_headers(raw_headers)
+    if not updates:
+        return 0
+
+    target = cookie_file or COOKIE_FILE
+    with _state_flock():
+        if not target.is_file():
+            return 0
+        try:
+            existing_raw = target.read_text(encoding="utf-8")
+        except OSError:
+            return 0
+        current = cookie_to_dict(parse_cookie_input(existing_raw))
+        changed = 0
+        for k, v in updates.items():
+            if v is None:
+                if k in current:
+                    del current[k]
+                    changed += 1
+            else:
+                if current.get(k) != v:
+                    current[k] = v
+                    changed += 1
+        if changed > 0:
+            merged_str = "; ".join(f"{k}={v}" for k, v in current.items())
+            write_secret_file(target, merged_str + "\n")
+        return changed
 
 
 def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path:
@@ -1285,6 +1525,7 @@ def run_curl_request(
     include_headers: bool = False,
     timeout: int = 30,
     with_meta: bool = False,
+    absorb_cookies: bool = True,
 ) -> tuple[str, str, str]:
     """通过 `curl -K -` 执行请求，返回 (http_status, effective_url, body_text)。
 
@@ -1296,10 +1537,12 @@ def run_curl_request(
 
     with tempfile.TemporaryDirectory(prefix="agx_") as tmpdir:
         os.chmod(tmpdir, 0o700)
+        tdir = Path(tmpdir)
         body_path: str | None = None
         if body is not None:
             raw_bytes = body.encode("utf-8") if isinstance(body, str) else body
-            body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", raw_bytes))
+            body_path = str(_write_temp_secret_bytes(tdir, "body.bin", raw_bytes))
+        hdr_path = tdir / "resp.hdr" if absorb_cookies else None
 
         cfg_text = _build_curl_config(
             url=url,
@@ -1310,6 +1553,7 @@ def run_curl_request(
             include_headers=include_headers,
             max_time=timeout,
             write_out=write_out,
+            dump_header_file=str(hdr_path) if hdr_path is not None else None,
         )
         proc = subprocess.run(
             ["curl", "-sS", "-K", "-"],
@@ -1317,6 +1561,8 @@ def run_curl_request(
             capture_output=True,
             timeout=timeout + 5,
         )
+        if hdr_path is not None:
+            _absorb_response_set_cookies(hdr_path)
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
             raise RuntimeError(f"curl 执行失败: {err}")
@@ -1390,6 +1636,101 @@ def load_state() -> dict[str, Any]:
             return data if isinstance(data, dict) else {}
         except (json.JSONDecodeError, OSError):
             return {}
+
+
+def load_config() -> dict[str, Any]:
+    """读取持久化用户配置 config.json（0600，受跨进程排他锁保护）。"""
+    with _state_flock():
+        if not CONFIG_FILE.exists():
+            return {}
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    """持久化用户配置到 config.json（权限 0600，受跨进程排他锁保护）。"""
+    with _state_flock():
+        write_secret_file(
+            CONFIG_FILE,
+            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+        )
+
+
+def _persist_detected_user_agent(ua: str | None) -> None:
+    """将提取到的真实浏览器 User-Agent 持久化至 session_state.json。"""
+    cleaned = _clean_user_agent(ua or "") if ua else None
+    if not cleaned:
+        return
+    with _state_flock():
+        disk = load_state()
+        disk["user_agent"] = cleaned
+        save_state(disk)
+
+
+def get_effective_user_agent(
+    state: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> str:
+    """按优先级解析生效 User-Agent：config.json > session_state.json > 内置默认。"""
+    cfg = config if config is not None else (load_config() if CONFIG_FILE.exists() else {})
+    cfg_ua = str(cfg.get("user_agent") or "").strip() if isinstance(cfg, dict) else ""
+    if cfg_ua:
+        return cfg_ua
+    st = state if state is not None else (load_state() if STATE_FILE.exists() else {})
+    st_ua = str(st.get("user_agent") or "").strip() if isinstance(st, dict) else ""
+    if st_ua:
+        return st_ua
+    return USER_AGENT
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _has_env_proxy_override(url: str) -> bool:
+    try:
+        scheme = (urllib.parse.urlparse(url).scheme or "https").lower()
+    except ValueError:
+        scheme = "https"
+    keys = ("ALL_PROXY", "all_proxy")
+    if scheme == "http":
+        keys = ("HTTP_PROXY", "http_proxy", *keys)
+    else:
+        keys = ("HTTPS_PROXY", "https_proxy", *keys)
+    return any(bool(os.environ.get(k, "").strip()) for k in keys)
+
+
+def _detect_env_proxy() -> str:
+    for k in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def get_effective_proxy(
+    config: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+) -> str:
+    """从 config.json（回退 session_state.json）读取持久化代理 URL。"""
+    cfg = config if config is not None else (load_config() if CONFIG_FILE.exists() else {})
+    if isinstance(cfg, dict):
+        p = str(cfg.get("proxy") or "").strip()
+        if p:
+            return p
+    st = state if state is not None else (load_state() if STATE_FILE.exists() else {})
+    if isinstance(st, dict):
+        p = str(st.get("proxy") or "").strip()
+        if p:
+            return p
+    return ""
 
 
 def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
@@ -1949,10 +2290,9 @@ def perform_sync(
     }
     with _state_flock():
         latest_prev = load_state() or prev
-        if "last_conversation" in latest_prev:
-            state["last_conversation"] = latest_prev["last_conversation"]
-        if "defaults" in latest_prev:
-            state["defaults"] = latest_prev["defaults"]
+        for keep_key in ("last_conversation", "defaults", "user_agent", "cookie_source", "proxy"):
+            if keep_key in latest_prev:
+                state[keep_key] = latest_prev[keep_key]
         save_state(state)
         save_env_file(state)
     if not quiet:
@@ -3478,6 +3818,7 @@ def _stream_http_subscription(
         os.chmod(tmpdir, 0o700)
         tdir = Path(tmpdir)
         body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
+        hdr_path = tdir / "resp.hdr"
         cfg_text = _build_curl_config(
             url=url,
             method="POST",
@@ -3486,6 +3827,7 @@ def _stream_http_subscription(
             connect_timeout=conn_to,
             max_time=curl_max_time,
             write_out=f"{marker}%{{http_code}}",
+            dump_header_file=str(hdr_path),
         )
         cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
 
@@ -3556,6 +3898,7 @@ def _stream_http_subscription(
                     proc.wait(timeout=2)
 
         stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        _absorb_response_set_cookies(hdr_path)
         if proc.returncode == 28 and not interrupted and not saw_terminal:
             timed_out = True
 
@@ -3967,12 +4310,14 @@ def chat_webchannel_mode(
         with tempfile.TemporaryDirectory(prefix="agx_wc_") as tmpdir:
             os.chmod(tmpdir, 0o700)
             wc_idle_to = max(1, int(args.timeout or DEFAULT_STREAM_TIMEOUT))
+            wc_hdr_path = Path(tmpdir) / "resp.hdr"
             back_cfg = _build_curl_config(
                 url=back_url,
                 method="GET",
                 headers=base_headers,
                 connect_timeout=min(STREAM_CONNECT_TIMEOUT, wc_idle_to),
                 max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+                dump_header_file=str(wc_hdr_path),
             )
             back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
             proc = subprocess.Popen(
@@ -4081,6 +4426,7 @@ def chat_webchannel_mode(
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=2)
+                _absorb_response_set_cookies(wc_hdr_path)
                 if proc.returncode == 28 and not saw_terminal:
                     timed_out = True
     except KeyboardInterrupt:
@@ -4177,6 +4523,7 @@ def _stream_http_raw_callback(
         os.chmod(tmpdir, 0o700)
         tdir = Path(tmpdir)
         body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
+        hdr_path = tdir / "resp.hdr"
         cfg_text = _build_curl_config(
             url=url,
             method="POST",
@@ -4185,6 +4532,7 @@ def _stream_http_raw_callback(
             connect_timeout=conn_to,
             max_time=curl_max_time,
             write_out=f"{marker}%{{http_code}}",
+            dump_header_file=str(hdr_path),
         )
         cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
 
@@ -4262,6 +4610,7 @@ def _stream_http_raw_callback(
                     proc.wait(timeout=2)
 
         stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        _absorb_response_set_cookies(hdr_path)
         if proc.returncode == 28 and not cancelled and not saw_terminal:
             timed_out = True
 
@@ -4684,12 +5033,14 @@ def stream_gemini_turn(
     with tempfile.TemporaryDirectory(prefix="agx_wc_stream_") as tmpdir:
         os.chmod(tmpdir, 0o700)
         wc_idle_to = max(1, int(timeout or DEFAULT_STREAM_TIMEOUT))
+        wc_hdr_path = Path(tmpdir) / "resp.hdr"
         back_cfg = _build_curl_config(
             url=back_url,
             method="GET",
             headers=base_headers,
             connect_timeout=min(STREAM_CONNECT_TIMEOUT, wc_idle_to),
             max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+            dump_header_file=str(wc_hdr_path),
         )
         back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
         proc = subprocess.Popen(
@@ -4815,6 +5166,7 @@ def stream_gemini_turn(
                     proc.wait(timeout=2)
             if proc.stderr is not None:
                 stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            _absorb_response_set_cookies(wc_hdr_path)
             if proc.returncode == 28 and not saw_terminal and not cancelled:
                 timed_out = True
 
@@ -4862,24 +5214,94 @@ def read_macos_clipboard() -> str:
     return proc.stdout.decode("utf-8", errors="replace")
 
 
-def write_macos_clipboard(text: str) -> bool:
-    """将文本写入 macOS 系统剪贴板（pbcopy）。"""
-    if sys.platform != "darwin":
-        return False
-    env = dict(os.environ)
-    env.setdefault("LANG", "en_US.UTF-8")
-    env.setdefault("LC_CTYPE", "en_US.UTF-8")
+OSC52_MAX_RAW_BYTES = 74994
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> bytes:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw
+    cut = raw[:max_bytes]
+    # 避免截断多字节 UTF-8 字符的延续字节
+    while cut and (cut[-1] & 0xC0) == 0x80:
+        cut = cut[:-1]
+    if cut and (cut[-1] & 0x80) != 0:
+        # 若末字节是未完整多字节首字节，回退一步
+        try:
+            cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return cut
+
+
+def build_osc52_sequence(text: str, *, in_tmux: bool | None = None) -> str:
+    """构造标准 OSC 52 剪贴板写入转义序列（在 tmux 下自动包裹 DCS 透传信封）。"""
+    raw_bytes = _truncate_utf8_bytes(text, OSC52_MAX_RAW_BYTES)
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    use_tmux = bool(os.environ.get("TMUX")) if in_tmux is None else bool(in_tmux)
+    if use_tmux:
+        return f"\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\"
+    return f"\x1b]52;c;{b64}\x07"
+
+
+def write_clipboard(text: str, *, tty_path: str = "/dev/tty") -> bool:
+    """跨平台剪贴板写入：macOS 走 pbcopy；Linux SSH/tmux 或无桌面工具时自动走 OSC 52 直写宿主机剪贴板。"""
+    if sys.platform == "darwin":
+        env = dict(os.environ)
+        env.setdefault("LANG", "en_US.UTF-8")
+        env.setdefault("LC_CTYPE", "en_US.UTF-8")
+        try:
+            proc = subprocess.run(
+                ["pbcopy"],
+                input=text.encode("utf-8"),
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            return proc.returncode == 0
+        except OSError:
+            return False
+
+    is_remote_or_tmux = bool(
+        os.environ.get("SSH_TTY")
+        or os.environ.get("SSH_CONNECTION")
+        or os.environ.get("TMUX")
+    )
+    if not is_remote_or_tmux and sys.platform.startswith("linux"):
+        local_cmds: list[list[str]] = []
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            local_cmds.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                local_cmds.append(["xclip", "-selection", "clipboard"])
+            if shutil.which("xsel"):
+                local_cmds.append(["xsel", "--clipboard", "--input"])
+        for cmd in local_cmds:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=text.encode("utf-8"),
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return True
+            except OSError:
+                continue
+
+    seq = build_osc52_sequence(text)
     try:
-        proc = subprocess.run(
-            ["pbcopy"],
-            input=text.encode("utf-8"),
-            capture_output=True,
-            env=env,
-            check=False,
-        )
-        return proc.returncode == 0
+        with open(tty_path, "wb", buffering=0) as tty_fh:
+            tty_fh.write(seq.encode("ascii"))
+            tty_fh.flush()
+        return True
     except OSError:
         return False
+
+
+def write_macos_clipboard(text: str) -> bool:
+    """兼容旧调用点：统一委托给跨平台 write_clipboard（支持 macOS pbcopy 与 Linux SSH/tmux OSC 52）。"""
+    return write_clipboard(text)
 
 
 def diagnose_cookie_failure(raw: str) -> str:
@@ -4948,8 +5370,13 @@ def save_cookie_and_report(raw: str, allow_non_google: bool = False) -> bool:
         return False
 
     write_secret_file(COOKIE_FILE, normalized + "\n")
+    detected_ua = extract_user_agent_from_raw(raw)
+    if detected_ua:
+        _persist_detected_user_agent(detected_ua)
     health = check_cookie_health(cookies)
     print(f"已规范化并保存 {health['total_keys']} 个 Cookie 到 {COOKIE_FILE} (权限 0600)")
+    if detected_ua:
+        print(f"已自动记录浏览器 User-Agent: {detected_ua}")
     print(
         f"核心登录 Cookie: {'完整' if health['core_ok'] else '缺少 ' + ', '.join(health['missing_core'])}"
     )
@@ -5074,6 +5501,26 @@ def cmd_login(args: argparse.Namespace) -> int:
     """一键自动扫描本地 Chrome 登录态（macOS/Linux 默认优先）或从剪贴板/文件导入 Cookie 并自动同步。"""
     pal = get_palette(args)
     import chrome_cookie as _cc
+
+    proxy_arg = getattr(args, "proxy", None)
+    if proxy_arg:
+        cfg = load_config()
+        if proxy_arg.strip().lower() in ("clear", "none", "off"):
+            cfg.pop("proxy", None)
+            save_config(cfg)
+            print(pal.meta("已清除持久化代理配置。"), flush=True)
+        else:
+            cfg["proxy"] = proxy_arg.strip()
+            save_config(cfg)
+            print(pal.meta(f"已固化代理配置: {cfg['proxy']}"), flush=True)
+    else:
+        cfg = load_config()
+        if not cfg.get("proxy"):
+            env_proxy = _detect_env_proxy()
+            if env_proxy:
+                cfg["proxy"] = env_proxy
+                save_config(cfg)
+                print(pal.meta(f"检测到当前环境代理，已自动记录到 {CONFIG_FILE}: {env_proxy}"), flush=True)
 
     if getattr(args, "list_profiles", False):
         b_name = getattr(args, "browser", None) or "chrome"
@@ -5203,6 +5650,171 @@ def cmd_sync(args: argparse.Namespace) -> int:
     )
     if not state.get("logged_in") and not args.allow_unauth:
         return 1
+    return 0
+
+
+def _append_keepalive_log(status: str, detail: str) -> None:
+    """向 keepalive.log 追加脱敏单行日志并维持 0600 权限与最大 500 行上限。"""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    safe_detail = detail.replace("\r", " ").replace("\n", " ").strip()
+    line = f"[{ts}] {status} {safe_detail}".rstrip()
+    with _state_flock():
+        lines: list[str] = []
+        if KEEPALIVE_LOG_FILE.is_file():
+            try:
+                lines = KEEPALIVE_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+        lines.append(line)
+        if len(lines) > 500:
+            lines = lines[-500:]
+        write_secret_file(KEEPALIVE_LOG_FILE, "\n".join(lines) + "\n")
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """管理持久化配置 config.json (proxy / user_agent / allowed_roots)。"""
+    pal = get_palette(args)
+    cfg = load_config()
+    modified = False
+
+    if args.proxy is not None:
+        val = args.proxy.strip()
+        if not val or val.lower() in ("clear", "none", "off"):
+            cfg.pop("proxy", None)
+        else:
+            cfg["proxy"] = val
+        modified = True
+
+    if args.user_agent is not None:
+        val = args.user_agent.strip()
+        if not val or val.lower() in ("reset", "clear", "default"):
+            cfg.pop("user_agent", None)
+        else:
+            cleaned = _clean_user_agent(val)
+            if not cleaned:
+                print(pal.error("无效的 User-Agent 字符串（过短或为空）。"), file=sys.stderr)
+                return 1
+            cfg["user_agent"] = cleaned
+        modified = True
+
+    if args.allowed_roots is not None:
+        raw_roots = args.allowed_roots.strip()
+        if not raw_roots or raw_roots.lower() in ("clear", "none"):
+            cfg.pop("allowed_roots", None)
+        else:
+            roots: list[str] = []
+            for item in raw_roots.split(":"):
+                s = item.strip()
+                if not s:
+                    continue
+                resolved = str(Path(s).expanduser().resolve())
+                if resolved not in roots:
+                    roots.append(resolved)
+            cfg["allowed_roots"] = roots
+        modified = True
+
+    if modified:
+        save_config(cfg)
+
+    if args.show or not modified:
+        state = load_state()
+        eff_ua = get_effective_user_agent(state=state, config=cfg)
+        eff_proxy = get_effective_proxy(config=cfg, state=state)
+        roots_val = cfg.get("allowed_roots") if isinstance(cfg.get("allowed_roots"), list) else []
+        print(pal.header(f"agx 持久化配置 ({CONFIG_FILE})"))
+        print(f"  proxy         : {eff_proxy or '(未配置)'}")
+        print(f"  user_agent    : {eff_ua}")
+        print(f"  allowed_roots : {':'.join(str(r) for r in roots_val) if roots_val else '(仅当前工作区 Git 根目录)'}")
+    else:
+        print(pal.ok(f"配置已更新并保存至 {CONFIG_FILE} (0600)。"))
+    return 0
+
+
+def cmd_keepalive(args: argparse.Namespace) -> int:
+    """静默执行一次无头 RotateCookies 保活续期，并记录脱敏日志。"""
+    import headless_refresh as _hr
+
+    cookie_str = load_cookie()
+    cookies = cookie_to_dict(cookie_str) if cookie_str else {}
+    if not cookie_str or "__Secure-1PSID" not in cookies:
+        _append_keepalive_log("SKIP", "no_cookie_imported")
+        if not args.once:
+            print("尚未导入 Google Cookie，已安全跳过 keepalive。")
+        return 0
+
+    state = load_state()
+    ok, _, new_state = _hr.try_headless_rotate_cookies(state, force=True)
+    if ok:
+        acct = mask_secret(str(new_state.get("email") or ""), False)
+        _append_keepalive_log("OK", f"rotated account={acct} logged_in=True")
+        if not args.once:
+            print(f"keepalive 成功 (account={acct})")
+        return 0
+
+    _append_keepalive_log("FAIL", "rotate_or_sync_failed")
+    if not args.once:
+        print("keepalive 失败：请检查网络/代理或重新运行 agx login。", file=sys.stderr)
+    return 1
+
+
+CARBON_WEB_AGENT_TEMPLATE = """---
+name: carbon-web
+description: Read-only delegation subagent that offloads deep reasoning, architecture review, and complex debugging to Gemini 4 Carbon via the agx MCP server using zero-token local code slicing.
+mainAgent: false
+subagent: true
+model: flash
+tools:
+  - view_file
+  - list_dir
+  - find_by_name
+  - grep_search
+---
+
+# System Prompt
+
+You are `carbon-web`, a read-only delegation subagent bridging the local repository with web Gemini 4 Carbon (`4 Carbon`) through the `agx` MCP server.
+
+## Available `agx` MCP Tools (`ServerName: "agx"` via `call_mcp_tool`)
+- `agx_auth_status`
+- `agx_conversations_list`
+- `agx_conversation_read`
+- `agx_task_start`
+- `agx_task_status`
+- `agx_task_reply`
+- `agx_task_cancel`
+
+(Note: On `agy 1.5.30`, `tools:` whitelists built-in local tools only—mechanically blocking file edits, shell commands, and nested subagent spawning—while `call_mcp_tool` exposes the 7 `agx` MCP tools configured in `~/.gemini/config/mcp_config.json`.)
+
+## Mandatory Execution Protocol
+
+1. **Locate Locally First (Zero-Token Code Slicing)**:
+   - Use local read-only tools (`grep_search`, `find_by_name`, `list_dir`, `view_file`) to pinpoint exact file paths and line ranges before calling `agx`.
+   - Pass targeted slices via `agx_task_start(..., context_files=["path/to/file.py:start-end"], workspace_root="<repo_root>", wait_seconds=25)`.
+   - Never copy-paste hundreds of lines of local code into `prompt`, and never rely on `@file` syntax inside `prompt`.
+2. **Async Long-Polling**:
+   - Dispatch with `agx_task_start(..., wait_seconds=25)`.
+   - While `status == "running"`, keep polling with `agx_task_status(task_id=..., wait_seconds=25)` until the task reaches a terminal state (`completed`, `needs_input`, `needs_approval`, `failed`, or `cancelled`).
+3. **Strict 154 Action Card Gate (`needs_approval`)**:
+   - If `status == "needs_approval"` (154 confirmation card), **NEVER** pass `user_confirmed=true` on your own!
+   - Immediately stop and report the verbatim card warning, risk details, and option labels back to the parent agent for explicit human approval.
+4. **Authentication Failure Handling**:
+   - When asked to verify login or when a task reports unauthenticated status, call `agx_auth_status` and return its exact JSON output without fabricating status.
+5. **Strict Read-Only & Non-Nesting Boundary**:
+   - Do not modify local files and do not attempt to spawn subagents.
+"""
+
+
+def cmd_init_agy(args: argparse.Namespace) -> int:
+    """在目标仓库一键生成 .agents/agents/carbon-web.md 子代理配置。"""
+    pal = get_palette(args)
+    base = Path(args.dir).expanduser().resolve() if getattr(args, "dir", None) else Path.cwd().resolve()
+    if not base.is_dir():
+        print(pal.error(f"目标目录不存在: {base}"), file=sys.stderr)
+        return 1
+    target = base / ".agents" / "agents" / "carbon-web.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(CARBON_WEB_AGENT_TEMPLATE, encoding="utf-8")
+    print(pal.ok(f"已生成 agy 自定义子代理配置: {target}"))
     return 0
 
 
@@ -5783,6 +6395,9 @@ KNOWN_SUBCOMMANDS = frozenset({
     "status",
     "models",
     "use",
+    "config",
+    "keepalive",
+    "init-agy",
     "chat",
     "list",
     "resume",
@@ -6842,6 +7457,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--no-wait", action="store_true", help="非监听模式：仅检查当前剪贴板，未命中直接退出")
     p_login.add_argument("--wait-seconds", type=int, default=180, help="剪贴板监听最大等待秒数（默认 180）")
     p_login.add_argument("--authuser", default=None, help="显式指定多账号槽位编号（默认自动从 cURL 识别或 0）")
+    p_login.add_argument("--proxy", default=None, help="持久化固化出站代理 URL（如 http://127.0.0.1:17890，传 clear 清除）")
     p_login.add_argument("--allow-unauth", action="store_true", help="允许无登录态探活")
     p_login.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
     _add_color_option(p_login)
@@ -6888,6 +7504,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_use.add_argument("--reset", action="store_true", help="恢复为内置默认配置")
     _add_color_option(p_use)
     p_use.set_defaults(func=cmd_use)
+
+    p_config = sub.add_parser("config", help="管理持久化配置 config.json（proxy / user-agent / allowed-roots）")
+    p_config.add_argument("--proxy", default=None, help="设置持久化出站代理 URL（传 clear 清除）")
+    p_config.add_argument("--user-agent", default=None, help="设置持久化 User-Agent（传 reset 恢复默认）")
+    p_config.add_argument("--allowed-roots", default=None, help="设置 MCP 本地代码切片白名单根目录（冒号分隔，传 clear 清除）")
+    p_config.add_argument("--show", action="store_true", help="显示当前生效配置")
+    _add_color_option(p_config)
+    p_config.set_defaults(func=cmd_config)
+
+    p_keepalive = sub.add_parser("keepalive", help="执行一次无头 RotateCookies 探活续期（适配 systemd timer / cron）")
+    p_keepalive.add_argument("--once", action="store_true", help="静默执行单次续期并返回 0/1，写脱敏日志到 keepalive.log")
+    p_keepalive.set_defaults(func=cmd_keepalive)
+
+    p_init_agy = sub.add_parser("init-agy", help="在目标仓库一键生成 .agents/agents/carbon-web.md 子代理定义")
+    p_init_agy.add_argument("--dir", default=None, help="目标仓库根目录（默认当前工作目录）")
+    _add_color_option(p_init_agy)
+    p_init_agy.set_defaults(func=cmd_init_agy)
 
     p_chat = sub.add_parser("chat", help="发起 agx 对话（加 -i 可直接进入交互 TUI）")
     p_chat.add_argument("prompt", nargs="?", help="发送给 Agent 的提示词文本（传 - 或留空可从标准输入管道读取）")

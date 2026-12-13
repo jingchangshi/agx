@@ -470,14 +470,22 @@ def bootstrap_chrome_login(
     return False, "", {}
 
 
+def _fallback_headless_rotate(state: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """无本机浏览器或浏览器刷新不可用时，回退到无头 RotateCookies 续期。"""
+    try:
+        import headless_refresh as _hr
+
+        return _hr.try_headless_rotate_cookies(state)
+    except Exception:  # noqa: BLE001
+        return False, "", state
+
+
 def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-    """当请求遇到 1061 会话轮换过期且当前绑定了 Chrome 来源时，自动从本地 Chrome 刷新一次 Cookie 与 XSRF。"""
+    """当请求遇到 1061 会话轮换过期时：绑定本地 Chrome 优先从 Chrome 刷新，否则/失败时回退无头 RotateCookies。"""
     global _LAST_AUTO_REFRESH_TS
-    if not is_supported_platform():
-        return False, "", state
     src = state.get("cookie_source")
-    if not isinstance(src, dict) or src.get("mode") != "chrome":
-        return False, "", state
+    if not is_supported_platform() or not isinstance(src, dict) or src.get("mode") != "chrome":
+        return _fallback_headless_rotate(state)
 
     with _AUTO_REFRESH_LOCK:
         now = time.monotonic()
@@ -496,7 +504,7 @@ def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict
             if not sessions and prof_id:
                 sessions = scan_chrome_google_sessions(browser=browser, profile=None)
             if not sessions:
-                return False, "", state
+                return _fallback_headless_rotate(state)
 
             for cand in sessions:
                 ga.write_secret_file(ga.COOKIE_FILE, cand["cookie_str"] + "\n")
@@ -518,8 +526,8 @@ def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict
                         new_state["cookie_source"] = disk["cookie_source"]
                     return True, cand["cookie_str"], new_state
         except Exception:  # noqa: BLE001
-            return False, "", state
-    return False, "", state
+            return _fallback_headless_rotate(state)
+    return _fallback_headless_rotate(state)
 
 
 def refresh_or_bootstrap_session(
@@ -527,13 +535,11 @@ def refresh_or_bootstrap_session(
     *,
     allow_interactive_bootstrap: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """统一会话自愈入口：已绑定 Chrome 时无感刷新；未绑定但在交互终端时尝试首次扫描绑定本机 Chrome。"""
-    if not is_supported_platform():
-        return False, "", state
+    """统一会话自愈入口：已绑定 Chrome 时无感刷新；未绑定但在交互终端时尝试本机 Chrome；失败或无头环境自动回退 RotateCookies。"""
     src = state.get("cookie_source")
-    if isinstance(src, dict) and src.get("mode") == "chrome":
+    if is_supported_platform() and isinstance(src, dict) and src.get("mode") == "chrome":
         return try_auto_refresh_from_chrome(state)
-    if allow_interactive_bootstrap and sys.stdin.isatty():
+    if is_supported_platform() and allow_interactive_bootstrap and sys.stdin.isatty():
         try:
             ok_b, new_ck, new_st = bootstrap_chrome_login(
                 authuser=str(state.get("authuser") or "0"),
@@ -543,5 +549,5 @@ def refresh_or_bootstrap_session(
             if ok_b and new_ck:
                 return True, new_ck, new_st
         except Exception:  # noqa: BLE001
-            return False, "", state
-    return False, "", state
+            pass
+    return _fallback_headless_rotate(state)

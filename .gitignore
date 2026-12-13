@@ -6,6 +6,10 @@ cookie.txt.*
 session_state.json
 session_state.json.*
 .session_state.lock
+config.json
+keepalive.log
+.headless_rotate.lock
+.headless_rotate.ts
 session.env
 gateway_config.json
 gateway.env
