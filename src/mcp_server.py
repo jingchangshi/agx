@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import datetime
 import fcntl
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -42,6 +44,252 @@ TASK_TTL_SECONDS = 7 * 86400
 MAX_TIMEOUT_SECONDS = 3600
 MIN_TIMEOUT_SECONDS = 30
 MAX_WAIT_SECONDS = 25.0
+
+MAX_CONTEXT_SLICES = 12
+MAX_CONTEXT_SLICE_BYTES = 64 * 1024
+MAX_CONTEXT_TOTAL_BYTES = 256 * 1024
+_BINARY_SNIFF_BYTES = 4096
+
+_SENSITIVE_DIR_NAMES = frozenset({".git", ".ssh", ".gnupg", ".aws"})
+_SENSITIVE_FILE_GLOBS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*cookie*",
+    "*secret*",
+    "*credential*",
+    "*token*",
+    "*.pem",
+    "*.key",
+    "id_rsa*",
+    "id_ed25519*",
+)
+_SPEC_LINE_RANGE_RE = re.compile(r"^(.*):(\d+)(?:-(\d+))?$")
+_EXT_LANG_MAP: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".jsx": "jsx",
+    ".go": "go",
+    ".rs": "rust",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".java": "java",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".zsh": "zsh",
+    ".ps1": "powershell",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+    ".md": "markdown",
+    ".sql": "sql",
+    ".html": "html",
+    ".css": "css",
+}
+
+
+def _find_git_root(start: Path) -> Path:
+    cur = start
+    for cand in (cur, *cur.parents):
+        if (cand / ".git").exists():
+            return cand
+    return start
+
+
+def _resolve_allowed_context_roots(workspace_root: str | None) -> tuple[Path, list[Path]]:
+    raw_ws = (
+        str(workspace_root).strip()
+        if workspace_root is not None and str(workspace_root).strip()
+        else (os.environ.get("AGX_WORKSPACE_ROOT", "").strip() or os.getcwd())
+    )
+    ws_real = Path(raw_ws).expanduser().resolve(strict=True)
+    if not ws_real.is_dir():
+        raise ValueError(f"workspace_root 不是有效目录: {raw_ws}")
+
+    roots: list[Path] = []
+    primary_root = _find_git_root(ws_real)
+    roots.append(primary_root)
+    if ws_real not in roots:
+        roots.append(ws_real)
+
+    cfg = ga.load_config()
+    cfg_roots = cfg.get("allowed_roots") if isinstance(cfg, dict) else None
+    extra_raw: list[str] = []
+    if isinstance(cfg_roots, list):
+        extra_raw.extend(str(x).strip() for x in cfg_roots if str(x).strip())
+    env_roots = os.environ.get("AGX_ALLOWED_ROOTS", "").strip()
+    if env_roots:
+        extra_raw.extend(x.strip() for x in env_roots.split(":") if x.strip())
+
+    for raw_r in extra_raw:
+        try:
+            rp = Path(raw_r).expanduser().resolve(strict=True)
+        except OSError:
+            continue
+        if rp.is_dir() and rp not in roots:
+            roots.append(rp)
+    return ws_real, roots
+
+
+def _check_sensitive_path(raw_path: Path, real_path: Path, spec: str) -> None:
+    blocked_dirs: list[Path] = []
+    for cand in (Path.home() / ".config" / "agx", ga.BASE_DIR):
+        try:
+            blocked_dirs.append(cand.resolve())
+        except OSError:
+            blocked_dirs.append(cand)
+    for bdir in blocked_dirs:
+        if real_path == bdir or real_path.is_relative_to(bdir):
+            raise PermissionError(f"安全门禁拦截：禁止读取 agx 凭证/配置目录文件: {spec}")
+
+    for path_obj in (raw_path, real_path):
+        for part in path_obj.parts:
+            if part.lower() in _SENSITIVE_DIR_NAMES:
+                raise PermissionError(f"安全门禁拦截：路径命中敏感目录黑名单 ({part}): {spec}")
+        fname_l = path_obj.name.lower()
+        for pat in _SENSITIVE_FILE_GLOBS:
+            if fnmatch.fnmatch(fname_l, pat):
+                raise PermissionError(f"安全门禁拦截：文件名命中敏感黑名单 ({pat}): {spec}")
+
+
+def _parse_context_file_spec(spec: str) -> tuple[str, int | None, int | None]:
+    text = str(spec or "").strip()
+    if not text:
+        raise ValueError("context_files 包含空路径项。")
+    m = _SPEC_LINE_RANGE_RE.match(text)
+    if m and m.group(1):
+        path_part = m.group(1)
+        start_line = int(m.group(2))
+        end_line = int(m.group(3)) if m.group(3) is not None else start_line
+        if start_line < 1 or end_line < start_line:
+            raise ValueError(f"无效行号范围: {spec}")
+        return path_part, start_line, end_line
+    return text, None, None
+
+
+def _read_safe_text_slice(
+    real_path: Path,
+    start_line: int | None,
+    end_line: int | None,
+    spec: str,
+) -> tuple[str, str, int]:
+    """读取受配额和二进制门禁保护的文本切片，返回 (content_str, lines_label, byte_len)。"""
+    with real_path.open("rb") as fh:
+        head = fh.read(_BINARY_SNIFF_BYTES)
+        if b"\x00" in head:
+            raise ValueError(f"安全门禁拦截：检测到二进制文件 (NUL 字节): {spec}")
+
+    if start_line is None:
+        fsize = real_path.stat().st_size
+        if fsize > MAX_CONTEXT_SLICE_BYTES:
+            raise ValueError(
+                f"安全门禁拦截：文件 {spec} 大小 ({fsize} B) 超过单切片上限 {MAX_CONTEXT_SLICE_BYTES} B（请使用 path:start-end 行号切片）。"
+            )
+        raw_bytes = real_path.read_bytes()
+        if b"\x00" in raw_bytes:
+            raise ValueError(f"安全门禁拦截：检测到二进制文件 (NUL 字节): {spec}")
+        text = raw_bytes.decode("utf-8", errors="replace")
+        line_count = len(text.splitlines()) or 1
+        return text, f"1-{line_count}", len(text.encode("utf-8"))
+
+    assert end_line is not None
+    selected_chunks: list[bytes] = []
+    acc_bytes = 0
+    actual_end = 0
+    with real_path.open("rb") as fh:
+        for lineno, raw_line in enumerate(fh, 1):
+            if lineno < start_line:
+                continue
+            if lineno > end_line:
+                break
+            if b"\x00" in raw_line:
+                raise ValueError(f"安全门禁拦截：检测到二进制文件 (NUL 字节): {spec}")
+            acc_bytes += len(raw_line)
+            if acc_bytes > MAX_CONTEXT_SLICE_BYTES:
+                raise ValueError(
+                    f"安全门禁拦截：切片 {spec} 超过单切片上限 {MAX_CONTEXT_SLICE_BYTES} B。"
+                )
+            selected_chunks.append(raw_line)
+            actual_end = lineno
+
+    if not selected_chunks:
+        raise ValueError(f"行号范围超出文件末尾: {spec}")
+
+    text = b"".join(selected_chunks).decode("utf-8", errors="replace")
+    return text, f"{start_line}-{actual_end}", len(text.encode("utf-8"))
+
+
+def _pack_safe_context_files(
+    context_files: list[str] | None,
+    workspace_root: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """受控本地代码切片打包器（路径边界硬门禁 + 敏感黑名单 + 二进制与配额门禁 + 审计账本）。"""
+    if not context_files:
+        return "", []
+    if not isinstance(context_files, list) or not all(isinstance(x, str) for x in context_files):
+        raise ValueError("`context_files` 必须是字符串数组。")
+    if len(context_files) > MAX_CONTEXT_SLICES:
+        raise ValueError(f"`context_files` 最多允许 {MAX_CONTEXT_SLICES} 个切片，当前收到 {len(context_files)} 个。")
+
+    ws_real, allowed_roots = _resolve_allowed_context_roots(workspace_root)
+    blocks: list[str] = []
+    ledger: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    for spec in context_files:
+        path_part, start_line, end_line = _parse_context_file_spec(spec)
+        raw_p = Path(path_part).expanduser()
+        if not raw_p.is_absolute():
+            raw_p = ws_real / raw_p
+        try:
+            real_p = raw_p.resolve(strict=True)
+        except OSError as exc:
+            raise FileNotFoundError(f"无法解析上下文切片路径 `{spec}`: {exc}") from exc
+
+        if not real_p.is_file():
+            raise ValueError(f"上下文切片路径不是普通文件: {spec}")
+
+        matching_root = next((r for r in allowed_roots if real_p.is_relative_to(r)), None)
+        if matching_root is None:
+            raise PermissionError(f"安全门禁拦截：路径越界（拒绝访问工作区根目录之外的文件）: {spec}")
+
+        _check_sensitive_path(raw_p, real_p, spec)
+
+        content_str, lines_label, byte_len = _read_safe_text_slice(real_p, start_line, end_line, spec)
+        total_bytes += byte_len
+        if total_bytes > MAX_CONTEXT_TOTAL_BYTES:
+            raise ValueError(
+                f"安全门禁拦截：本轮上下文切片累计大小 ({total_bytes} B) 超过总上限 {MAX_CONTEXT_TOTAL_BYTES} B。"
+            )
+
+        try:
+            rel_path = real_p.relative_to(ws_real).as_posix()
+        except ValueError:
+            rel_path = real_p.relative_to(matching_root).as_posix()
+
+        digest = hashlib.sha256(content_str.encode("utf-8")).hexdigest()
+        lang = _EXT_LANG_MAP.get(real_p.suffix.lower(), "")
+        fence = "````" if "```" in content_str else "```"
+        body_clean = content_str.rstrip("\n")
+        blocks.append(
+            f'<file path="{rel_path}" lines="{lines_label}" bytes="{byte_len}" sha256="{digest[:16]}">\n'
+            f"{fence}{lang}\n{body_clean}\n{fence}\n"
+            f"</file>"
+        )
+        ledger.append({
+            "path": rel_path,
+            "lines": lines_label,
+            "bytes": byte_len,
+            "sha256": digest,
+        })
+
+    packed = "<local_context_files>\n" + "\n\n".join(blocks) + "\n</local_context_files>"
+    return packed, ledger
 
 _REDACT_KEYS = tuple(ga.GOOGLE_SESSION_COOKIE_KEYS) + ("X-Framework-XSRF-Token", "SNlM0e")
 _SENSITIVE_TEXT_RE = re.compile(
@@ -417,6 +665,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 "request_id": cur.get("parent_request_id") or "",
                 "response_id": cur.get("parent_response_id") or "",
                 "completed_at": cur["updated_at"],
+                "context_attachments": list(req_cfg.get("context_attachments") or []),
             })
             cur["rounds"] = rounds[-20:]
             _write_task_unlocked(tid, cur)
@@ -482,6 +731,8 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         "round_count": len(task.get("rounds") or []),
         "updated_at": task.get("updated_at") or "",
     }
+    if task.get("context_attachments"):
+        view["context_attachments"] = list(task.get("context_attachments") or [])
     if status == "running":
         view["live_thoughts"] = list(task.get("live_thoughts") or [])[-6:]
         view["live_statuses"] = list(task.get("live_statuses") or [])[-6:]
@@ -675,6 +926,12 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
     conv_target = str(args.get("conversation") or "").strip()
 
+    ctx_block, ctx_ledger = _pack_safe_context_files(
+        args.get("context_files"),
+        args.get("workspace_root"),
+    )
+    final_prompt = f"{prompt}\n\n{ctx_block}" if ctx_block else prompt
+
     task_id = f"gt_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     worker_token = uuid.uuid4().hex
     now_iso = _utc_now_iso()
@@ -690,14 +947,16 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
         "conversation_id": conv_target if isup.CONV_ID_RE.match(conv_target) else "",
         "parent_request_id": str(args.get("parent_request_id") or "").strip(),
         "parent_response_id": str(args.get("parent_response_id") or "").strip(),
+        "context_attachments": ctx_ledger,
         "pending_request": {
-            "prompt": prompt,
+            "prompt": final_prompt,
             "conversation_target": conv_target,
             "model": model_arg,
             "effort": effort_arg,
             "transport": transport_arg,
             "feature_mode": feature_arg,
             "timeout": timeout_s,
+            "context_attachments": ctx_ledger,
         },
         "rounds": [],
         "live_thoughts": [],
@@ -817,6 +1076,18 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
         if not reply_text:
             raise ValueError("缺少回复内容：请提供 `prompt`、`questionnaire_answers`、`action_choice` 或 `elicitation_index`。")
 
+        ctx_ledger: list[dict[str, Any]] = []
+        raw_ctx_files = args.get("context_files")
+        if raw_ctx_files:
+            if cur_status == "needs_approval":
+                raise ValueError("响应 154 操作确认卡片时不允许附带 `context_files`。")
+            ctx_block, ctx_ledger = _pack_safe_context_files(
+                raw_ctx_files,
+                args.get("workspace_root"),
+            )
+            if ctx_block:
+                reply_text = f"{reply_text}\n\n{ctx_block}"
+
         prev_req = dict(task.get("pending_request") or {})
         timeout_s = max(
             MIN_TIMEOUT_SECONDS,
@@ -831,6 +1102,10 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
         task["live_statuses"] = []
         task["live_text_preview"] = ""
         task["errors"] = []
+        if ctx_ledger:
+            existing_att = list(task.get("context_attachments") or [])
+            existing_att.extend(ctx_ledger)
+            task["context_attachments"] = existing_att[-60:]
         task["pending_request"] = {
             "prompt": reply_text,
             "conversation_target": str(task.get("conversation_id") or ""),
@@ -839,6 +1114,7 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
             "transport": str(args.get("transport") or prev_req.get("transport") or "").strip() or None,
             "feature_mode": str(args.get("feature_mode") or prev_req.get("feature_mode") or "").strip() or None,
             "timeout": timeout_s,
+            "context_attachments": ctx_ledger,
         }
         _write_task_unlocked(tid, task)
         pid = _spawn_detached_worker(tid, worker_token)
@@ -927,6 +1203,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "必填：任务描述或提问内容"},
+                "context_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 12,
+                    "description": "可选：受控本地代码切片路径列表（支持相对/绝对路径及可选行号范围，如 'src/scheduler.py' 或 'src/scheduler.py:45-180'；最多 12 个切片，单切片 <=64KB，总计 <=256KB）",
+                },
+                "workspace_root": {
+                    "type": "string",
+                    "description": "可选：工作区根目录路径（未传时优先取环境变量 AGX_WORKSPACE_ROOT 或当前工作目录）",
+                },
                 "conversation": {"type": "string", "description": "可选：续聊目标（c_xxx、网页 URL 或分享短链）"},
                 "model": {"type": "string", "description": "可选：模型代号（carbon / neon / hydrogen / auto），默认沿用 agx 全局配置"},
                 "effort": {"type": "string", "description": "可选：思考强度（auto / low / medium / high / max）"},
@@ -962,6 +1248,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "task_id": {"type": "string", "description": "必填：目标任务 ID"},
                 "prompt": {"type": "string", "description": "常规续聊文本"},
+                "context_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 12,
+                    "description": "可选：受控本地代码切片路径列表（支持相对/绝对路径及可选行号范围，如 'src/scheduler.py:45-180'；最多 12 个切片，单切片 <=64KB，总计 <=256KB）",
+                },
+                "workspace_root": {
+                    "type": "string",
+                    "description": "可选：工作区根目录路径（未传时优先取环境变量 AGX_WORKSPACE_ROOT 或当前工作目录）",
+                },
                 "questionnaire_answers": {"type": "array", "items": {"type": "string"}, "description": "回答 151 多题选择问卷的有序答案数组"},
                 "action_choice": {"type": "string", "description": "响应 154 操作确认卡的按钮文本（如 '允许' 或 '不允许'）"},
                 "user_confirmed": {"type": "boolean", "default": False, "description": "154 安全确认门禁：仅在已向终端用户展示完整风险并获明确同意后才可设为 true"},
