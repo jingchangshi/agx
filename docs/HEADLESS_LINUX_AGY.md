@@ -85,7 +85,35 @@ systemctl --user list-timers agx-keepalive.timer --no-pager
 
 > 环境前置要求：Python 3.10+（零第三方依赖）、系统 `curl`、`git`。
 
-### Step 1：拉取源码、验证测试并安装单文件程序
+### 推荐：一键幂等初始化脚本（可重复安全执行）
+
+仓库内置了幂等部署脚本 [`scripts/setup_headless_linux.sh`](../scripts/setup_headless_linux.sh)，一次执行即可完成：**单测 → 单文件构建与安装 → 代理持久化 → 默认锁定 `4 Carbon (max)` → 创建并启用 `systemd --user` 保活定时器（无 systemd 自动回退幂等 `crontab`）→ 全机免初始化 `agy` 接入（MCP + 全局 `carbon-web` 子代理 + 全局 `carbon-offload` 技能，零 `~/.agents/rules/` 污染）**。
+
+```bash
+git clone <你的 agx 仓库地址> ~/workspace/agx
+cd ~/workspace/agx
+
+# 自动沿用当前 Shell 的 HTTPS_PROXY/ALL_PROXY；如需显式指定代理可加 --proxy http://127.0.0.1:17890
+./scripts/setup_headless_linux.sh
+```
+
+常用可选参数（均为幂等，已部署过的服务器可直接重跑补齐缺失的 systemd 定时器或 `agy` 配置）：
+- `--proxy <URL|auto|none>`：显式固化出站代理，或传 `none` 跳过代理配置
+- `--skip-tests`：跳过本地离线单测（加快重复执行）
+- `--no-build`：已有 `bin/agx` 时跳过重建
+- `--no-keepalive` / `--no-agy`：按需跳过定时器或 `agy` 集成
+
+脚本执行完毕后，若该服务器尚未导入 Cookie，运行提示的 1 行激活命令即可（Win11 Edge 无痕窗口复制 `Copy as cURL` 后粘贴按 `Ctrl-D`）：
+
+```bash
+agx login --from-stdin && agx use -m carbon -e max && agx status
+```
+
+---
+
+### 手动分步参考（若需逐项排查或自定义）
+
+#### Step 1：拉取源码、验证测试并安装单文件程序
 
 ```bash
 git clone <你的 agx 仓库地址> ~/workspace/agx
